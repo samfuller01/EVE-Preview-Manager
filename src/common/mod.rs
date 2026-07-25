@@ -5,5 +5,6 @@
 pub mod color;
 pub mod constants;
 pub mod debug;
+pub mod eve_logs;
 pub mod ipc;
 pub mod types;

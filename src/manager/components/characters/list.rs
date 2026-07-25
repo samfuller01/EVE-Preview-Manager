@@ -245,6 +245,7 @@ pub fn render_cycle_group_column(
                                         match slot {
                                             crate::config::profile::CycleSlot::Eve(name) => {
                                                 ui.label(name);
+                                                render_jump_cloak_badge(ui, state, name);
                                             }
                                             crate::config::profile::CycleSlot::Source(name) => {
                                                 ui.colored_label(
@@ -328,4 +329,36 @@ pub fn render_cycle_group_column(
                 }
             });
     });
+}
+
+/// Render a small "time left on jump cloak" badge next to a character's
+/// name, if we have an estimate for them. Renders nothing if the character
+/// has no known recent jump (no logged-in EVE client, or logs haven't been
+/// found on disk).
+///
+/// See [`crate::common::eve_logs`] for how this estimate is derived and its
+/// accuracy caveats.
+fn render_jump_cloak_badge(ui: &mut egui::Ui, state: &mut CharactersState, character_name: &str) {
+    let Some(status) = state.jump_cloak_status(character_name) else {
+        return;
+    };
+    let Some(remaining) = status.remaining else {
+        return;
+    };
+
+    let seconds = remaining.as_secs();
+    let color = if seconds > 30 {
+        egui::Color32::from_rgb(120, 200, 255) // plenty of time left
+    } else if seconds > 10 {
+        egui::Color32::from_rgb(230, 200, 80) // getting close
+    } else {
+        egui::Color32::from_rgb(230, 90, 90) // about to drop
+    };
+
+    ui.add_space(6.0);
+    ui.colored_label(color, format!("🛡 {seconds}s")).on_hover_text(
+        "Estimated Jump Cloak time remaining, based on this character's most recent \
+         system change. This is a best-effort maximum, not a guarantee — EVE doesn't log \
+         when a cloak is broken early by moving, entering warp, or activating a module.",
+    );
 }

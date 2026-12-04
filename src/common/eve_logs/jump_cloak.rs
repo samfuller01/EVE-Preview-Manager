@@ -1,214 +1,231 @@
-//! Estimating remaining Jump Cloak time for a character from their chat logs.
-//!
-//! See the [module docs](super) for how and why this works, and its
-//! accuracy caveat: this reports the *maximum possible* time remaining,
-//! assuming the character has taken no action since jumping. EVE never
-//! logs "cloak broken early," so there's no way to detect that from disk.
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use std::path::Path;
-use std::time::Duration;
-
-use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-use super::chatlog::{self, Chatlog};
-use super::discovery;
+use super::{chatlog, discovery};
 
-/// Jump Cloak Timer duration per EVE Online mechanics: 60 seconds after a
-/// jump completes, or until the ship takes an action, whichever is first.
-/// <https://wiki.eveuniversity.org/Cloaking#Jump_Cloak>
-pub const JUMP_CLOAK_DURATION: Duration = Duration::from_secs(60);
+const CLOAK_SECONDS: i64 = 60;
+const RECENT_FILE_AGE: Duration = Duration::from_secs(120);
 
-/// Best-effort jump cloak status for one character at a point in time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JumpCloakStatus {
-    pub character_name: String,
-    /// Best estimate of when the character's most recent jump completed
-    /// (taken from the timestamp of the "Channel changed to Local" message
-    /// in their newest Local channel chat log).
-    pub jumped_at: DateTime<Utc>,
-    /// Time remaining on the jump cloak, assuming nothing has broken it
-    /// early. `None` once the full 60 second window has elapsed.
-    pub remaining: Option<Duration>,
+type Jump = (String, DateTime<Utc>);
+
+struct CachedLog {
+    modified: SystemTime,
+    len: u64,
+    jump: Option<Jump>,
 }
 
-impl JumpCloakStatus {
-    /// Whether the jump cloak could still be active. This is an upper
-    /// bound: it can be `true` even if the character has already broken
-    /// their own cloak by taking an action, since that isn't observable
-    /// from logs.
-    pub fn is_possibly_active(&self) -> bool {
-        self.remaining.is_some()
+#[derive(Default)]
+pub struct JumpCloakTracker {
+    root: Option<PathBuf>,
+    logs: HashMap<PathBuf, CachedLog>,
+    jumps: JumpSnapshot,
+}
+
+impl JumpCloakTracker {
+    pub fn refresh(&mut self) {
+        if self.root.is_none() {
+            self.root = discovery::find_logs_root();
+        }
+
+        self.jumps.0.clear();
+        let Some(root) = &self.root else { return };
+        let mut previous = std::mem::take(&mut self.logs);
+        for (folder, is_chat) in [("Gamelogs", false), ("Chatlogs", true)] {
+            let Ok(entries) = fs::read_dir(root.join(folder)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("txt")
+                    || (is_chat && !entry.file_name().to_string_lossy().starts_with("Local_"))
+                {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                let Ok(modified) = metadata.modified() else {
+                    continue;
+                };
+                if !metadata.is_file() || modified.elapsed().unwrap_or_default() > RECENT_FILE_AGE {
+                    continue;
+                }
+                let cached = match previous.remove(&path) {
+                    Some(log) if log.modified == modified && log.len == metadata.len() => log,
+                    _ => {
+                        let Ok(jump) = read_jump(&path, is_chat) else {
+                            continue;
+                        };
+                        CachedLog {
+                            modified,
+                            len: metadata.len(),
+                            jump,
+                        }
+                    }
+                };
+
+                if let Some((listener, timestamp)) = &cached.jump {
+                    self.jumps
+                        .0
+                        .entry(listener.to_lowercase())
+                        .and_modify(|latest| *latest = (*latest).max(*timestamp))
+                        .or_insert(*timestamp);
+                }
+                self.logs.insert(path, cached);
+            }
+        }
     }
 
-    /// Seconds remaining, rounded down, for display purposes. `0` once expired.
-    pub fn remaining_seconds(&self) -> u64 {
-        self.remaining.map(|d| d.as_secs()).unwrap_or(0)
+    pub fn snapshot(&self) -> JumpSnapshot {
+        self.jumps.clone()
     }
 }
 
-/// Look up the current jump cloak status for a character by scanning their
-/// most recent Local channel chat log under `logs_root`.
-///
-/// Returns `Ok(None)` (rather than an error) when there's simply no data to
-/// work with yet -- e.g. the character hasn't changed systems since chat
-/// logging was enabled, or no matching log file exists.
-pub fn lookup(
-    logs_root: &Path,
-    character_name: &str,
-    now: DateTime<Utc>,
-) -> Result<Option<JumpCloakStatus>> {
-    let chatlogs_dir = discovery::chatlogs_dir(logs_root);
-    let Some(log_path) = discovery::find_latest_local_chatlog(&chatlogs_dir, character_name)?
-    else {
+#[derive(Clone, Default)]
+pub struct JumpSnapshot(HashMap<String, DateTime<Utc>>);
+
+impl JumpSnapshot {
+    pub fn remaining_seconds(&self, character: &str, now: DateTime<Utc>) -> Option<i64> {
+        let jumped_at = self.0.get(&character.to_lowercase())?;
+        let elapsed = (now - *jumped_at).num_seconds();
+        (0..CLOAK_SECONDS)
+            .contains(&elapsed)
+            .then_some(CLOAK_SECONDS - elapsed)
+    }
+}
+
+fn read_jump(path: &Path, is_chat: bool) -> anyhow::Result<Option<Jump>> {
+    let bytes = fs::read(path)?;
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
+        chatlog::decode_utf16le(&bytes)?
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let Some(listener) = chatlog::listener(&text) else {
         return Ok(None);
     };
+    let mut last_system = None;
+    let mut latest = None;
 
-    let log = chatlog::read_file(&log_path)?;
-    let Some(jumped_at) = jump_timestamp(&log) else {
-        return Ok(None);
-    };
-
-    Ok(Some(status_at(character_name, jumped_at, now)))
-}
-
-/// Determine the "entered system" timestamp from a parsed Local chat log:
-/// prefer the first "Channel changed to Local" message, falling back to the
-/// log's own "Session started" header timestamp (which is set the moment
-/// the channel/log is opened, i.e. essentially the same instant) if that
-/// message is missing for any reason.
-fn jump_timestamp(log: &Chatlog) -> Option<DateTime<Utc>> {
-    log.lines
-        .iter()
-        .find(|line| line.message.starts_with("Channel changed to Local"))
-        .map(|line| line.timestamp)
-        .or(log.header.session_started)
-}
-
-fn status_at(
-    character_name: &str,
-    jumped_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> JumpCloakStatus {
-    let elapsed = (now - jumped_at).to_std().unwrap_or(Duration::ZERO);
-    let remaining = JUMP_CLOAK_DURATION.checked_sub(elapsed);
-    JumpCloakStatus {
-        character_name: character_name.to_string(),
-        jumped_at,
-        remaining,
+    // EVE can append while we read. Process only complete lines.
+    for line in text
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+    {
+        let Some((timestamp, body)) = chatlog::split_timestamped_line(line) else {
+            continue;
+        };
+        let is_jump = if is_chat {
+            let Some(system) = body.strip_prefix("EVE System > Channel changed to Local : ") else {
+                continue;
+            };
+            // EVE's game log can omit wormhole jumps, including between known-space
+            // systems. The first Local message only establishes the login system.
+            last_system
+                .replace(system)
+                .is_some_and(|previous| previous != system)
+        } else {
+            body.strip_prefix("(None) Jumping from ")
+                .and_then(|route| route.split_once(" to "))
+                .is_some_and(|(from, to)| !from.is_empty() && !to.is_empty() && from != to)
+                || body.starts_with("(notify) As you pass through the wormhole you realize that it collapses behind you.")
+        };
+        if is_jump {
+            latest = Some(latest.map_or(timestamp, |prior: DateTime<Utc>| prior.max(timestamp)));
+        }
     }
+    Ok(latest.map(|timestamp| (listener.to_owned(), timestamp)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::eve_logs::chatlog::{ChatlogHeader, ChatlogLine, encode_utf16le_with_bom};
-    use chrono::TimeZone;
-
-    fn sample_log(jumped_at: DateTime<Utc>) -> Chatlog {
-        Chatlog {
-            header: ChatlogHeader {
-                channel_name: Some("Local".to_string()),
-                listener: Some("Sam Fuller".to_string()),
-                session_started: Some(jumped_at),
-            },
-            lines: vec![ChatlogLine {
-                timestamp: jumped_at,
-                sender: "EVE System".to_string(),
-                message: "Channel changed to Local : Jita".to_string(),
-            }],
-        }
-    }
+    use std::io::Write;
 
     #[test]
-    fn reports_remaining_time_within_window() {
-        let jumped_at = Utc.with_ymd_and_hms(2024, 1, 15, 20, 15, 32).unwrap();
-        let now = jumped_at + chrono::Duration::seconds(20);
-
-        let status = status_at("Sam Fuller", jumped_at, now);
-
-        assert_eq!(status.remaining, Some(Duration::from_secs(40)));
-        assert_eq!(status.remaining_seconds(), 40);
-        assert!(status.is_possibly_active());
-    }
-
-    #[test]
-    fn reports_expired_after_sixty_seconds() {
-        let jumped_at = Utc.with_ymd_and_hms(2024, 1, 15, 20, 15, 32).unwrap();
-        let now = jumped_at + chrono::Duration::seconds(90);
-
-        let status = status_at("Sam Fuller", jumped_at, now);
-
-        assert_eq!(status.remaining, None);
-        assert_eq!(status.remaining_seconds(), 0);
-        assert!(!status.is_possibly_active());
-    }
-
-    #[test]
-    fn reports_full_duration_at_the_instant_of_jump() {
-        let jumped_at = Utc.with_ymd_and_hms(2024, 1, 15, 20, 15, 32).unwrap();
-
-        let status = status_at("Sam Fuller", jumped_at, jumped_at);
-
-        assert_eq!(status.remaining, Some(JUMP_CLOAK_DURATION));
-    }
-
-    #[test]
-    fn extracts_jump_timestamp_from_channel_change_line() {
-        let jumped_at = Utc.with_ymd_and_hms(2024, 1, 15, 20, 15, 33).unwrap();
-        let log = sample_log(jumped_at);
-
-        assert_eq!(jump_timestamp(&log), Some(jumped_at));
-    }
-
-    #[test]
-    fn falls_back_to_session_started_header_when_no_channel_change_line() {
-        let jumped_at = Utc.with_ymd_and_hms(2024, 1, 15, 20, 15, 33).unwrap();
-        let log = Chatlog {
-            header: ChatlogHeader {
-                channel_name: Some("Local".to_string()),
-                listener: Some("Sam Fuller".to_string()),
-                session_started: Some(jumped_at),
-            },
-            lines: vec![],
-        };
-
-        assert_eq!(jump_timestamp(&log), Some(jumped_at));
-    }
-
-    #[test]
-    fn lookup_returns_none_when_no_matching_log_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("Chatlogs")).unwrap();
-
-        let result = lookup(dir.path(), "Sam Fuller", Utc::now()).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn lookup_end_to_end_against_a_real_file_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let chatlogs_dir = dir.path().join("Chatlogs");
-        std::fs::create_dir_all(&chatlogs_dir).unwrap();
-
-        let contents = "------------------------------------------------------------\r\n\
-Channel Name:  Local\r\n\
-Listener:      Sam Fuller\r\n\
-Session started: 2024.01.15 20:15:32\r\n\
-------------------------------------------------------------\r\n\
-[ 2024.01.15 20:15:33 ] EVE System > Channel changed to Local : Jita\r\n";
-        std::fs::write(
-            chatlogs_dir.join("Local_20240115_201532.txt"),
-            encode_utf16le_with_bom(contents),
+    fn tracks_gate_and_wormhole_jumps_for_their_own_characters() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("Gamelogs")).unwrap();
+        fs::create_dir(root.path().join("Chatlogs")).unwrap();
+        let game = root.path().join("Gamelogs/20260707_130000_123.txt");
+        fs::write(
+            &game,
+            concat!(
+                "  Gamelog\n  Listener: Gate Pilot\n",
+                "[ 2026.07.07 13:00:00 ] (None) Jumping from Jita to Perimeter\n",
+                "[ 2026.07.07 13:00:10 ] (notify) Session change already in progress.\n",
+            ),
         )
         .unwrap();
+        let local = root.path().join("Chatlogs/Local_20260707_130000_456.txt");
+        fn write_chat(path: &Path, lines: &str) {
+            let bytes: Vec<u8> = [0xff, 0xfe]
+                .into_iter()
+                .chain(lines.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect();
+            fs::write(path, bytes).unwrap();
+        }
+        let initial = concat!(
+            "  Listener: Hole Pilot\r\n",
+            "\u{feff}[ 2026.07.07 13:00:01 ] EVE System > Channel changed to Local : J104632\r\n",
+        );
+        write_chat(&local, initial);
+        let mut tracker = JumpCloakTracker {
+            root: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let now = chatlog::split_timestamped_line("[ 2026.07.07 13:00:15 ] test")
+            .unwrap()
+            .0;
+        tracker.refresh();
+        assert_eq!(
+            tracker.snapshot().remaining_seconds("Gate Pilot", now),
+            Some(45)
+        );
+        assert_eq!(
+            tracker.snapshot().remaining_seconds("Hole Pilot", now),
+            None
+        );
 
-        let jumped_at = Utc.with_ymd_and_hms(2024, 1, 15, 20, 15, 33).unwrap();
-        let now = jumped_at + chrono::Duration::seconds(10);
+        write_chat(
+            &local,
+            &format!(
+                "{initial}\u{feff}[ 2026.07.07 13:00:12 ] EVE System > Channel changed to Local : J133250\r\n"
+            ),
+        );
+        tracker.refresh();
+        assert_eq!(
+            tracker.snapshot().remaining_seconds("Hole Pilot", now),
+            Some(57)
+        );
+        assert_eq!(
+            tracker.snapshot().remaining_seconds("Other Pilot", now),
+            None
+        );
 
-        let status = lookup(dir.path(), "Sam Fuller", now).unwrap().unwrap();
-        assert_eq!(status.character_name, "Sam Fuller");
-        assert_eq!(status.jumped_at, jumped_at);
-        assert_eq!(status.remaining, Some(Duration::from_secs(50)));
+        let mut game = fs::OpenOptions::new().append(true).open(game).unwrap();
+        writeln!(
+            game,
+            "[ 2026.07.07 13:00:15 ] (None) Jumping from Perimeter to Jita"
+        )
+        .unwrap();
+        tracker.refresh();
+        assert_eq!(
+            tracker.snapshot().remaining_seconds("Gate Pilot", now),
+            Some(60)
+        );
+        let later = now + chrono::TimeDelta::seconds(60);
+        assert_eq!(
+            tracker.snapshot().remaining_seconds("Gate Pilot", later),
+            None
+        );
+        assert_eq!(
+            tracker.snapshot().remaining_seconds("Hole Pilot", later),
+            None
+        );
     }
 }

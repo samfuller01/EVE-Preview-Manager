@@ -47,7 +47,7 @@ EVE Preview Manager is a Linux-native tool for managing multiple EVE Online clie
 7. **Save & Apply**: Click "Save & Apply" to save your current configuration and refresh the previews.
 8. **Swap Profiles**: Swapping profiles can be done quickly by right-clicking the system tray icon and selecting the desired profile.
 
-Each EVE character’s preview shows a 60-second jump-cloak countdown after a detected jump. The app reads stargate events from Gamelogs and uses Local channel transitions to detect wormhole jumps when there is no explicit event. Keep EVE’s game and chat logging enabled. If your installation stores logs in a custom location, set `EVE_LOGS_DIR` to the directory containing `Gamelogs` and `Chatlogs` before starting the app.
+Each EVE character’s preview shows the seconds remaining and a shrinking jump-cloak bar after a detected jump. The app reads stargate events from Gamelogs and uses Local channel transitions to detect wormhole jumps when there is no explicit event. Keep EVE’s game and chat logging enabled. If your installation stores logs in a custom location, set `EVE_LOGS_DIR` to the directory containing `Gamelogs` and `Chatlogs` before starting the app.
 
 The timer estimates when jump cloak expires. It continues counting down if you break cloak early, and other actions that change your system can also trigger it.
 

@@ -5,7 +5,7 @@ use tracing::error;
 use x11rb::connection::Connection;
 use x11rb::protocol::render::{ConnectionExt as RenderExt, CreatePictureAux, PictOp, Picture};
 use x11rb::protocol::xproto::{
-    Char2b, ConnectionExt as XprotoExt, CreateGCAux, Gcontext, ImageFormat, Pixmap,
+    Char2b, ConnectionExt as XprotoExt, CreateGCAux, Gcontext, ImageFormat, Pixmap, Rectangle,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -309,15 +309,24 @@ impl<'a> OverlayRenderer<'a> {
             (identity.display, config.text_color)
         };
 
-        let label;
-        let display_name = if let Some(seconds) = identity.jump_cloak_seconds {
-            label = format!("{display_name} ({seconds}s)");
-            label.trim_start()
-        } else {
-            display_name
-        };
+        self.draw_text(
+            display_name,
+            text_color,
+            config.text_offset,
+            dimensions,
+            font_renderer,
+        )
+    }
 
-        if display_name.is_empty() || text_color >> 24 == 0 {
+    fn draw_text(
+        &self,
+        text: &str,
+        text_color: u32,
+        offset: TextOffset,
+        dimensions: Dimensions,
+        font_renderer: &FontRenderer,
+    ) -> Result<()> {
+        if text.is_empty() || text_color >> 24 == 0 {
             return Ok(());
         }
 
@@ -368,9 +377,9 @@ impl<'a> OverlayRenderer<'a> {
                             .image_text8(
                                 pixmap,
                                 gc,
-                                config.text_offset.x,
-                                config.text_offset.y + font_renderer.size() as i16,
-                                display_name.as_bytes(),
+                                offset.x,
+                                offset.y + font_renderer.size() as i16,
+                                text.as_bytes(),
                             )
                             .context("Failed to draw X11 text");
                         // Release the GC even if text serialization or drawing failed.
@@ -383,12 +392,12 @@ impl<'a> OverlayRenderer<'a> {
             }
         } else {
             let rendered = font_renderer
-                .render_text(display_name, text_color)
+                .render_text(text, text_color)
                 .context("Failed to rasterize text")?;
             if rendered.width > 0 && rendered.height > 0 {
                 self.composite_text_layer(
                     Dimensions::new(rendered.width as u16, rendered.height as u16),
-                    config.text_offset,
+                    offset,
                     |pixmap, _| {
                         // Fontdue supplies premultiplied BGRA pixels for the whole layer.
                         self.conn
@@ -474,6 +483,74 @@ impl<'a> OverlayRenderer<'a> {
         Ok(())
     }
 
+    fn draw_jump_cloak(
+        &self,
+        seconds: i64,
+        dimensions: Dimensions,
+        margin: u16,
+        font_renderer: &FontRenderer,
+    ) -> Result<()> {
+        let text_size = font_renderer.size().ceil() as u16;
+        let height = text_size.saturating_add(10);
+        let width = text_size.saturating_mul(3).saturating_add(12).max(42);
+        let inset = margin.saturating_add(3);
+        let width = width.min(dimensions.width.saturating_sub(inset.saturating_mul(2)));
+        let Some(top) = dimensions.height.checked_sub(inset.saturating_add(height)) else {
+            return Ok(());
+        };
+        if width < 12 {
+            return Ok(());
+        }
+        let left = (dimensions.width - width) / 2;
+        let bar_width = width - 6;
+        let filled = (u32::from(bar_width) * seconds.clamp(1, 60) as u32).div_ceil(60) as u16;
+        let track = Rectangle {
+            x: (left + 3) as i16,
+            y: (top + height - 5) as i16,
+            width: bar_width,
+            height: 3,
+        };
+
+        for (rect, color) in [
+            (
+                Rectangle {
+                    x: left as i16,
+                    y: top as i16,
+                    width,
+                    height,
+                },
+                0xff111821,
+            ),
+            (track, 0xff414c57),
+            (
+                Rectangle {
+                    width: filled,
+                    ..track
+                },
+                if seconds <= 10 {
+                    0xffffb357
+                } else {
+                    0xff59e5db
+                },
+            ),
+        ] {
+            self.conn.render_fill_rectangles(
+                PictOp::SRC,
+                self.overlay_picture,
+                crate::common::color::HexColor::from_argb32(color).to_x11_color(),
+                &[rect],
+            )?;
+        }
+
+        self.draw_text(
+            &format!("{seconds:02}s"),
+            0xfff8fbff,
+            TextOffset::from_border_edge((left + 5) as i16, (top + 1) as i16),
+            dimensions,
+            font_renderer,
+        )
+    }
+
     /// Draws the overlay content with strict Z-order:
     /// 1. Skipped Indicator (Red X) - Bottom
     /// 2. Text (Name) - Middle
@@ -522,6 +599,11 @@ impl<'a> OverlayRenderer<'a> {
                 "Failed to update name overlay for '{}'",
                 identity.style
             ))?;
+
+        if let Some(seconds) = identity.jump_cloak_seconds {
+            self.draw_jump_cloak(seconds, dimensions, effective_size, font_renderer)
+                .context("Failed to draw jump cloak badge")?;
+        }
 
         // 4. Draw Border (Top Layer)
         // Only if size > 0 and enabled
@@ -728,12 +810,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
-    fn jump_cloak_countdown_repaints_and_clears_overlay_text() {
+    fn jump_cloak_badge_shrinks_and_clears_on_a_small_preview() {
         assert_eq!(std::env::var("EPM_X11_TESTS").as_deref(), Ok("1"));
         let (conn, screen_number) = x11rb::connect(None).unwrap();
         let screen = &conn.setup().roots[screen_number];
         let formats = crate::x11::CachedFormats::new(&conn, screen).unwrap();
-        let config = DaemonConfig {
+        let mut config = DaemonConfig {
             profile: Profile::default(),
             character_thumbnails: Default::default(),
             custom_source_thumbnails: Default::default(),
@@ -741,17 +823,18 @@ mod tests {
             runtime_hidden: false,
         }
         .build_display_config();
+        config.text_color = 0;
         let font_id = conn.generate_id().unwrap();
         conn.open_font(font_id, b"fixed").unwrap().check().unwrap();
         let font = FontRenderer::X11Fallback {
             font_id,
             size: 12.0,
         };
-        let dimensions = Dimensions::new(160, 100);
+        let dimensions = Dimensions::new(100, 75);
         let identity = OverlayIdentity {
             kind: SourceKind::Eve,
             style: "Gate Pilot",
-            display: "Gate Pilot",
+            display: "A long character alias that fills the preview",
             jump_cloak_seconds: None,
         };
         let overlay = OverlayRenderer::new(
@@ -789,8 +872,19 @@ mod tests {
 
         let baseline = draw(None);
         let first = draw(Some(60));
-        assert!(baseline != first);
-        assert!(first != draw(Some(59)));
+        let halfway = draw(Some(30));
+        let low = draw(Some(9));
+        let pixels = |image: &[u8], color: u32| {
+            image
+                .chunks_exact(4)
+                .filter(|pixel| *pixel == color.to_ne_bytes())
+                .count()
+        };
+
+        assert_eq!(pixels(&first, 0xff59e5db), 42 * 3);
+        assert_eq!(pixels(&halfway, 0xff59e5db), 21 * 3);
+        assert_eq!(pixels(&low, 0xffffb357), 7 * 3);
+        assert!(pixels(&first, 0xfff8fbff) > 0);
         assert!(baseline == draw(None));
     }
 

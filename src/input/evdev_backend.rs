@@ -47,7 +47,7 @@ struct XTimestampSource {
 impl XTimestampSource {
     fn new() -> Result<Self> {
         let (conn, screen_number) =
-            x11rb::connect(None).context("Failed to connect to X11 for evdev timestamps")?;
+            crate::x11::connect().context("Failed to connect to X11 for evdev timestamps")?;
         let root = conn.setup().roots[screen_number].root;
         let window = conn.generate_id()?;
         conn.create_window(
@@ -576,7 +576,7 @@ mod tests {
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn server_timestamps_transfer_focus_and_survive_activation_and_motion() {
         let source = timestamp_source();
-        let (observer, screen_number) = x11rb::connect(None).unwrap();
+        let (observer, screen_number) = crate::x11::connect().unwrap();
         let screen = &observer.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&observer).unwrap();
         let target = observer.generate_id().unwrap();
@@ -678,7 +678,7 @@ mod tests {
     #[ignore = "requires isolated Xvfb and EPM_X11_TESTS=1"]
     fn timestamp_filters_unrelated_events_and_cleans_up_its_window() {
         let source = timestamp_source();
-        let (observer, _) = x11rb::connect(None).unwrap();
+        let (observer, _) = crate::x11::connect().unwrap();
         observer
             .change_window_attributes(
                 source.window,

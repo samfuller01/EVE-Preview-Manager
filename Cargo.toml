@@ -11,6 +11,7 @@ codegen-units = 1
 
 [dependencies]
 x11rb = { version = "0.14.0", features = ["composite", "damage", "render", "tracing"] }
+x11rb-protocol = "0.14.0"
 anyhow = "1.0.104"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

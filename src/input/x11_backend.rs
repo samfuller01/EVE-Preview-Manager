@@ -69,7 +69,7 @@ impl HotkeyBackend for X11Backend {
 
     fn is_available() -> bool {
         // Check if we can connect to X11
-        x11rb::connect(None).is_ok()
+        crate::x11::connect().is_ok()
     }
 
     fn name() -> &'static str {
@@ -95,7 +95,7 @@ fn run_x11_listener(
 ) -> Result<()> {
     // Connect to X11
     let (conn, screen_num) =
-        x11rb::connect(None).context("Failed to connect to X11 for hotkey listening")?;
+        crate::x11::connect().context("Failed to connect to X11 for hotkey listening")?;
 
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
@@ -602,9 +602,9 @@ mod tests {
                 Ok("1"),
                 "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
             );
-            let (grabber, screen) = x11rb::connect(None).unwrap();
+            let (grabber, screen) = crate::x11::connect().unwrap();
             let root = grabber.setup().roots[screen].root;
-            let (recipient, _) = x11rb::connect(None).unwrap();
+            let (recipient, _) = crate::x11::connect().unwrap();
             let test = Self {
                 grabber,
                 recipient,

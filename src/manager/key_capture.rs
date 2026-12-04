@@ -141,7 +141,7 @@ fn capture_position_x11(cancel_rx: Receiver<()>) -> Result<PositionPickResult> {
 }
 
 fn capture_position_overlay(cancel_rx: &Receiver<()>) -> Result<PositionPickResult> {
-    let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
+    let (conn, screen_num) = crate::x11::connect().context("Failed to connect to X11")?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
 
@@ -341,7 +341,7 @@ fn intern_atom<C: Connection>(conn: &C, name: &[u8]) -> Result<u32> {
 }
 
 fn capture_position_root_grab(cancel_rx: &Receiver<()>) -> Result<PositionPickResult> {
-    let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
+    let (conn, screen_num) = crate::x11::connect().context("Failed to connect to X11")?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
 
@@ -500,7 +500,7 @@ fn capture_key_x11(
     state_tx: Sender<CaptureState>,
     cancel_rx: Receiver<()>,
 ) -> Result<CaptureResult> {
-    let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
+    let (conn, screen_num) = crate::x11::connect().context("Failed to connect to X11")?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
 

@@ -11,7 +11,7 @@ pub struct WindowInfo {
 }
 
 pub fn get_running_applications() -> Result<Vec<WindowInfo>> {
-    let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
+    let (conn, screen_num) = crate::x11::connect().context("Failed to connect to X11")?;
     let screen = &conn.setup().roots[screen_num];
 
     // Get _NET_CLIENT_LIST atom

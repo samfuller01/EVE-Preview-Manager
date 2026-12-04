@@ -937,6 +937,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x11rb 0.14.0",
+ "x11rb-protocol 0.14.0",
 ]
 
 [[package]]

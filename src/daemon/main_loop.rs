@@ -158,7 +158,7 @@ fn initialize_x11() -> Result<(
     crate::x11::CachedFormats,
 )> {
     // Initial screen metrics are required for auto-scaling thumbnails.
-    let (conn, screen_num) = x11rb::connect(None)
+    let (conn, screen_num) = crate::x11::connect()
         .context("Failed to connect to X11 server. Is DISPLAY set correctly?")?;
 
     let screen = &conn.setup().roots[screen_num];
@@ -1408,7 +1408,7 @@ mod tests {
             Ok("1"),
             "run display tests with EPM_X11_TESTS=1 under an isolated Xvfb server"
         );
-        let (conn, screen_number) = x11rb::connect(None).unwrap();
+        let (conn, screen_number) = crate::x11::connect().unwrap();
         let screen = &conn.setup().roots[screen_number];
         let atoms = CachedAtoms::new(&conn).unwrap();
         let formats = CachedFormats::new(&conn, screen).unwrap();

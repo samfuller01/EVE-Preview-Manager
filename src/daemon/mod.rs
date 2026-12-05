@@ -5,6 +5,7 @@ mod cycle_state;
 mod dispatcher;
 pub mod font;
 mod group_drag;
+mod jump_cloak_focus;
 mod main_loop;
 
 pub mod handlers;

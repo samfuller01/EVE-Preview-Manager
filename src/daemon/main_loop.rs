@@ -27,6 +27,7 @@ use super::cycle_state::{CycleActivation, CycleState};
 use super::dispatcher::{EventContext, handle_event};
 use super::font;
 use super::group_drag::GroupDragState;
+use super::jump_cloak_focus::JumpCloakFocus;
 use super::session_state::SessionState;
 use super::thumbnail::Thumbnail;
 
@@ -181,7 +182,8 @@ fn initialize_x11() -> Result<(
             EventMask::SUBSTRUCTURE_NOTIFY
                 | EventMask::BUTTON_PRESS
                 | EventMask::BUTTON_RELEASE
-                | EventMask::POINTER_MOTION,
+                | EventMask::POINTER_MOTION
+                | EventMask::PROPERTY_CHANGE,
         ),
     )
     .context("Failed to set event mask on root window")?;
@@ -483,6 +485,9 @@ async fn run_event_loop(
         }
     });
 
+    let mut jump_focus = JumpCloakFocus::default();
+    let mut focus_changed = true;
+
     // Heartbeat timer (3s interval) - skip missed ticks to prevent backlog
     let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(3));
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -509,6 +514,25 @@ async fn run_event_loop(
                 .poll_for_event()
                 .context("Failed to poll for X11 event")?
             {
+                match &event {
+                    x11rb::protocol::Event::PropertyNotify(event)
+                        if event.window == screen.root && event.atom == atoms.net_active_window =>
+                    {
+                        focus_changed = true;
+                    }
+                    x11rb::protocol::Event::FocusIn(event) if event.mode == NotifyMode::NORMAL => {
+                        focus_changed = true;
+                    }
+                    x11rb::protocol::Event::FocusOut(event)
+                        if event.mode == NotifyMode::NORMAL
+                            && event.detail != NotifyDetail::INFERIOR =>
+                    {
+                        jump_focus.focus_left(event.event);
+                        focus_changed = true;
+                    }
+                    _ => {}
+                }
+
                 // Scope the mutable borrows for event handling
                 {
                     let mut context = EventContext {
@@ -527,6 +551,12 @@ async fn run_event_loop(
                     let _ = handle_event(&mut context, event)
                         .inspect_err(|err| error!(error = ?err, "Event handling error"));
                 }
+            }
+
+            if std::mem::take(&mut focus_changed) {
+                let window = active_tracked_source_window(&ctx, &resources.eve_clients, None);
+                let character = focused_eve_character(&resources, window);
+                jump_focus.select(window, character, &jump_cloak.borrow());
             }
 
             // Flush any pending requests to X server
@@ -590,6 +620,7 @@ async fn run_event_loop(
             );
         }
 
+        let jump_focus_deadline = jump_focus.deadline();
         tokio::select! {
             biased;  // Process branches in order - prioritize hotkeys over heartbeat/IPC
 
@@ -815,22 +846,19 @@ async fn run_event_loop(
                 });
             }
 
+            _ = tokio::time::sleep_until(jump_focus_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if jump_focus_deadline.is_some() => {
+                let ctx = AppContext { conn, screen, atoms, formats };
+                let window = active_tracked_source_window(&ctx, &resources.eve_clients, None);
+                let character = focused_eve_character(&resources, window);
+                let jumps = jump_cloak.borrow_and_update();
+                jump_focus.dismiss(window, character, &jumps);
+                refresh_jump_cloaks(&mut resources, &display_config, &font_renderer, &jump_focus, &jumps);
+            }
+
             Ok(()) = jump_cloak.changed() => {
                 let jumps = jump_cloak.borrow_and_update();
-                let now = chrono::Utc::now();
-                for thumbnail in resources.eve_clients.values_mut() {
-                    if thumbnail.source_kind() != crate::common::types::SourceKind::Eve {
-                        continue;
-                    }
-                    let seconds = jumps.remaining_seconds(thumbnail.live_character_name(), now);
-                    let identity = thumbnail.effective_source_identity();
-                    let skipped = resources.cycle.is_skipped(identity.as_ref());
-                    if let Err(error) = thumbnail.set_jump_cloak_seconds(
-                        seconds, &display_config, skipped, &font_renderer,
-                    ) {
-                        debug!(%error, character = thumbnail.live_character_name(), "Failed to redraw jump cloak");
-                    }
-                }
+                refresh_jump_cloaks(&mut resources, &display_config, &font_renderer, &jump_focus, &jumps);
             }
 
             // 4. Send Heartbeat (Lower priority - can wait)
@@ -914,6 +942,39 @@ async fn run_event_loop(
                     }
                 }
             }
+        }
+    }
+}
+
+fn focused_eve_character<'a>(
+    resources: &'a DaemonResources<'_>,
+    window: Option<Window>,
+) -> Option<&'a str> {
+    let thumbnail = resources.eve_clients.get(&window?)?;
+    let character = thumbnail.live_character_name();
+    (thumbnail.source_kind() == crate::common::types::SourceKind::Eve && !character.is_empty())
+        .then_some(character)
+}
+
+fn refresh_jump_cloaks(
+    resources: &mut DaemonResources<'_>,
+    display_config: &crate::config::DisplayConfig,
+    font_renderer: &font::FontRenderer,
+    focus: &JumpCloakFocus,
+    jumps: &crate::common::eve_logs::jump_cloak::JumpSnapshot,
+) {
+    let now = chrono::Utc::now();
+    for thumbnail in resources.eve_clients.values_mut() {
+        if thumbnail.source_kind() != crate::common::types::SourceKind::Eve {
+            continue;
+        }
+        let seconds = focus.remaining_seconds(jumps, thumbnail.live_character_name(), now);
+        let identity = thumbnail.effective_source_identity();
+        let skipped = resources.cycle.is_skipped(identity.as_ref());
+        if let Err(error) =
+            thumbnail.set_jump_cloak_seconds(seconds, display_config, skipped, font_renderer)
+        {
+            debug!(%error, character = thumbnail.live_character_name(), "Failed to redraw jump cloak");
         }
     }
 }

@@ -20,20 +20,20 @@ struct Jump {
 struct LogEvents {
     game_jump: Option<Jump>,
     local_jump: Option<Jump>,
-    movement: Option<DateTime<Utc>>,
+    cloak_break: Option<DateTime<Utc>>,
 }
 
 impl LogEvents {
     fn merge(&mut self, other: &Self) {
         self.game_jump = self.game_jump.take().max(other.game_jump.clone());
         self.local_jump = self.local_jump.take().max(other.local_jump.clone());
-        self.movement = self.movement.max(other.movement);
+        self.cloak_break = self.cloak_break.max(other.cloak_break);
     }
 
     fn active_jump(&self, now: DateTime<Utc>) -> Option<(DateTime<Utc>, i64)> {
         let jump = self.game_jump.as_ref().max(self.local_jump.as_ref())?;
         // Local can report the same arrival a few seconds after the game log.
-        // A movement event after the jump must also clear that later report.
+        // Evidence of a cloak break after the jump must also clear that later report.
         let started_at = match (&self.game_jump, &self.local_jump) {
             (Some(game), Some(local))
                 if (game.destination.is_none() || game.destination == local.destination)
@@ -44,7 +44,7 @@ impl LogEvents {
             _ => jump.at,
         };
         if self
-            .movement
+            .cloak_break
             .is_some_and(|at| at >= started_at && at <= now)
         {
             return None;
@@ -180,14 +180,14 @@ fn read_events(path: &Path, is_chat: bool) -> anyhow::Result<Option<(String, Log
                 }));
             }
         } else if let Some(jump) = game_jump(timestamp, body) {
-            // Game log order distinguishes motion before and after a jump
+            // Game log order distinguishes cloak breaks before and after a jump
             // when both events have the same one-second timestamp.
-            if events.movement == Some(timestamp) {
-                events.movement = None;
+            if events.cloak_break == Some(timestamp) {
+                events.cloak_break = None;
             }
             events.game_jump = events.game_jump.max(Some(jump));
-        } else if confirms_movement(body) {
-            events.movement = events.movement.max(Some(timestamp));
+        } else if confirms_cloak_break(body) {
+            events.cloak_break = events.cloak_break.max(Some(timestamp));
         }
     }
     Ok(Some((listener.to_lowercase(), events)))
@@ -210,7 +210,11 @@ fn game_jump(at: DateTime<Utc>, body: &str) -> Option<Jump> {
     Some(Jump { at, destination })
 }
 
-fn confirms_movement(body: &str) -> bool {
+fn confirms_cloak_break(body: &str) -> bool {
+    if let Some(combat) = body.strip_prefix("(combat) ") {
+        return reports_damage(combat);
+    }
+
     let Some(notification) = body.strip_prefix("(notify) ") else {
         return false;
     };
@@ -223,13 +227,76 @@ fn confirms_movement(body: &str) -> bool {
     ) || notification.starts_with("Autopilot warping to ")
         || notification.starts_with("Interference from the warp you are doing is preventing your sensors from getting a target lock on ")
         || notification.starts_with("Your cloak deactivates due to proximity to a nearby ")
+        || notification.starts_with("Regrouping to ")
         || (notification.starts_with("Following ") && notification.ends_with(" in warp"))
+}
+
+fn reports_damage(message: &str) -> bool {
+    // EVE wraps both the amount and direction in formatting tags.
+    let text = skip_formatting(message);
+    let (amount, rest) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
+    let direction = skip_formatting(rest);
+    amount.parse::<u64>().is_ok_and(|amount| amount > 0)
+        && (direction.starts_with("to ")
+            || direction.starts_with("to<")
+            || direction.starts_with("from ")
+            || direction.starts_with("from<"))
+}
+
+fn skip_formatting(mut text: &str) -> &str {
+    text = text.trim_start();
+    while let Some((_, rest)) = text.strip_prefix('<').and_then(|tag| tag.split_once('>')) {
+        text = rest.trim_start();
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_logged_cloak_break_ends_the_active_jump() {
+        let jump_log = concat!(
+            "Listener: Gate Pilot\n",
+            "[ 2026.07.07 13:00:00 ] (None) Jumping from Jita to Perimeter\n",
+        );
+        let (now, _) = chatlog::split_timestamped_line("[ 2026.07.07 13:00:10 ] test").unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (message, clears) in [
+            (
+                "(combat) <color=0xff00ffff><b>141</b> <color=0x77ffffff><font size=10>to</font> <b>Target</b>",
+                true,
+            ),
+            (
+                "(combat) <color=0xffcc0000><b>1196</b> <color=0x77ffffff><font size=10>from</font> <b>Attacker</b>",
+                true,
+            ),
+            ("(combat) 3 from Attacker - Hits", true),
+            ("(notify) Regrouping to Fleet Commander", true),
+            ("(notify) Following Fleet Commander in warp", true),
+            (
+                "(notify) Your cloak deactivates due to proximity to a nearby Stargate.",
+                true,
+            ),
+            ("(combat) 0 to Target - Grazes", false),
+            ("(combat) Your turret misses Target completely", false),
+            ("(combat) 1125 GJ energy neutralized from Attacker", false),
+            (
+                "(notify) Fleet Commander invited you to join their fleet",
+                false,
+            ),
+        ] {
+            fs::write(
+                file.path(),
+                format!("{jump_log}[ 2026.07.07 13:00:05 ] {message}\n"),
+            )
+            .unwrap();
+            let (_, events) = read_events(file.path(), false).unwrap().unwrap();
+            assert_eq!(events.active_jump(now).is_none(), clears, "{message}");
+        }
+    }
 
     #[test]
     fn clears_only_the_moving_character_and_does_not_restart_on_late_local() {

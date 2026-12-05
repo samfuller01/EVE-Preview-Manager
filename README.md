@@ -49,7 +49,7 @@ EVE Preview Manager is a Linux-native tool for managing multiple EVE Online clie
 
 Each EVE character’s preview shows the seconds remaining and a shrinking jump-cloak bar after a detected jump. The app reads stargate events from Gamelogs and uses Local channel transitions to detect wormhole jumps when there is no explicit event. Keep EVE’s game and chat logging enabled. If your installation stores logs in a custom location, set `EVE_LOGS_DIR` to the directory containing `Gamelogs` and `Chatlogs` before starting the app.
 
-Selecting a character with a countdown clears it after 1.5 seconds of uninterrupted focus. The countdown also clears early when the game log confirms an approach, warp, or cloak deactivation for that character. EVE does not log every manual movement, so a silent cloak break can leave the countdown visible until it expires. Other actions that change your system can also trigger the timer.
+Selecting a character with a countdown clears it after 1.5 seconds of uninterrupted focus. The countdown also clears early when the game log records damage dealt or taken, a fleet warp or regroup, a proximity decloak, or another confirmed movement event for that character. EVE does not log every manual movement, so a silent cloak break can leave the countdown visible until it expires. Other actions that change your system can also trigger the timer.
 
 **Note**: Configuration is stored in `~/.config/eve-preview-manager/config.json`.
 
